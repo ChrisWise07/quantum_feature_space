@@ -1,52 +1,38 @@
+"""High-level simulator class orchestrating open-system qubit dynamics and QFS extraction."""
+
+from dataclasses import dataclass
+from typing import Optional
+
 import torch
 
-from typing import Optional
-from dataclasses import dataclass
-
 from qubit_sim.qubit_sim_funcs import (
-    construct_hamiltonian_for_each_timestep_noise_relisation_batchwise,
-    return_exponentiated_scaled_hamiltonians,
+    compute_expectations_from_total_unitary,
+    compute_total_unitary_2x2,
     compute_unitary_at_timestep,
-    create_interaction_hamiltonians_for_each_timestep_noise_relisation_batchwise,
-    construct_batch_of_qfs_operators,
-    compute_unitaries_for_all_time_steps_with_non_commuting_hamiltonians,
-    compute_unitaries_for_all_time_steps_with_commuting_hamiltonians,
+    compute_unitary_from_pauli_channels,
+    construct_hamiltonian_for_each_timestep_noise_realisation_batchwise,
+    return_exponentiated_scaled_hamiltonians,
 )
 
 
 @dataclass
 class QubitSimulator:
-    """
-    Class to simulate the evolution of a qubit under the influence of
-    a control Hamiltonian and a noise Hamiltonian.
+    """Simulates single-qubit evolution under time-dependent control and noise Hamiltonians.
+
+    Implements the open quantum system evolution governed by H(t) = H_ctrl(t) + H_noise(t)
+    (Section 2, Eqs. 1-3 and Section 3.4, Eq. 14) and extracts the 9-dimensional
+    Quantum Feature Space (QFS) expectation values.
 
     Attributes:
-        delta_t (float):
-            The time step.
-        control_static_operators (torch.Tensor):
-            The static operators for the control Hamiltonian. Expected
-            shape:
-            (
-                num_control_channels,
-                system_dimension,
-                system_dimension,
-            )
-        control_dynamic_operators (torch.Tensor):
-            The dynamic operators for the control Hamiltonian. Expected
-            shape:
-            (
-                num_control_channels,
-                system_dimension,
-                system_dimension,
-            )
-        noise_dynamic_operators (torch.Tensor):
-            The dynamic operators for the noise Hamiltonian. Expected
-            shape:
-            (
-                num_noise_channels,
-                system_dimension,
-                system_dimension,
-            )
+        delta_t: Discrete simulation timestep duration Delta_t = T / M.
+        max_amp: Global amplitude multiplier applied to the control pulse time series.
+        noise_dynamic_operators: Pauli operators coupled to the stochastic noise
+            channels, of shape (num_noise_channels, system_dimension, system_dimension).
+        control_dynamic_operators: Pauli operators coupled to the control pulse
+            channels, of shape (system_dimension, system_dimension) or
+            (num_control_channels, system_dimension, system_dimension).
+        control_static_operators: Optional static drift operators for the control
+            Hamiltonian, of shape (num_static_channels, system_dimension, system_dimension).
     """
 
     delta_t: float
@@ -54,41 +40,23 @@ class QubitSimulator:
     noise_dynamic_operators: torch.Tensor
     control_dynamic_operators: torch.Tensor
     control_static_operators: Optional[torch.Tensor] = None
-    ideal_matrices: Optional[torch.Tensor] = None
-    commuting_control_hamiltonians: bool = False
-    commuting_noise_hamiltonians: bool = False
 
-    def __post_init__(self):
-        if self.commuting_control_hamiltonians:
-            self.compute_unitaries_for_all_time_steps_func = (
-                lambda h,
-                dt: compute_unitaries_for_all_time_steps_with_commuting_hamiltonians(
-                    h, dt
-                )
-            )
-
-        else:
-            self.compute_unitaries_for_all_time_steps_func = (
-                lambda h,
-                dt: compute_unitaries_for_all_time_steps_with_non_commuting_hamiltonians(
-                    return_exponentiated_scaled_hamiltonians(h, dt)
-                )
-            )
-
-    def set_max_amp(self, max_amp: float):
-        """
-        Sets the max amplitude of the control pulses.
-
-        Args:
-            max_amp (float):
-                The max amplitude of the control pulses.
-        """
-        self.max_amp = max_amp
-
-    def compute_all_timesteps_control_unitaries(
+    def compute_control_hamiltonians(
         self,
         control_pulse_time_series: torch.Tensor,
     ) -> torch.Tensor:
+        """Constructs the control Hamiltonian H_ctrl(t_m) across all timesteps and shots.
+
+        Args:
+            control_pulse_time_series: Control pulse amplitudes f_j(t_m) of shape
+                (num_timesteps, num_shots, num_control_channels) or
+                (batch_size, num_timesteps, num_control_channels).
+
+        Returns:
+            Control Hamiltonian tensor of shape
+            (num_timesteps, num_shots, system_dimension, system_dimension) or
+            (batch_size, num_timesteps, system_dimension, system_dimension).
+        """
         total_num_examples = control_pulse_time_series.shape[0]
 
         batched_control_operators = self.control_dynamic_operators.repeat(
@@ -102,120 +70,131 @@ class QubitSimulator:
         else:
             batched_static_operators = None
 
-        control_hamiltonians = (
-            construct_hamiltonian_for_each_timestep_noise_relisation_batchwise(
-                time_evolving_elements=control_pulse_time_series * self.max_amp,
-                operators_for_time_evolving_elements=batched_control_operators,
-                operators_for_static_elements=batched_static_operators,
-            )
+        return construct_hamiltonian_for_each_timestep_noise_realisation_batchwise(
+            time_evolving_elements=control_pulse_time_series * self.max_amp,
+            operators_for_time_evolving_elements=batched_control_operators,
+            operators_for_static_elements=batched_static_operators,
         )
 
-        return self.compute_unitaries_for_all_time_steps_func(
-            h=control_hamiltonians,
-            dt=self.delta_t,
-        )
-
-    def compute_qfs_operators(
+    def compute_noise_hamiltonians(
         self,
-        all_timesteps_control_unitaries: torch.Tensor,
         noise: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Compute the qfs operators for the given control unitary
-        time series.
+        """Constructs the noise Hamiltonian H_noise(t_m) across all batches, timesteps, and shots.
 
         Args:
-            all_timesteps_control_unitaries (torch.Tensor):
-                The time series representing the pulses suggested by the
-                model. Expected shape:
-                (
-                    total_num_examples,
-                    num_time_steps,
-                    system_dimension,
-                    system_dimension,
-                )
+            noise: Stochastic noise realisations beta_j(t_m) of shape
+                (batch_size, num_timesteps, num_shots, num_noise_channels).
+
         Returns:
-            qdq_dag_ops (torch.Tensor):
-                The qdq_dag operators. Expected shape:
-                (
-                    total_num_examples,
-                    num_time_steps,
-                    system_dimension,
-                    system_dimension,
-                )
+            Noise Hamiltonian tensor of shape
+            (batch_size, num_timesteps, num_shots, system_dimension, system_dimension).
         """
-        total_num_examples = all_timesteps_control_unitaries.shape[0]
+        total_num_examples = noise.shape[0]
 
         batched_noise_operators = self.noise_dynamic_operators.repeat(
             total_num_examples, 1, 1, 1
         )
 
-        noise_hamiltonians = (
-            construct_hamiltonian_for_each_timestep_noise_relisation_batchwise(
-                time_evolving_elements=noise,
-                operators_for_time_evolving_elements=batched_noise_operators,
-            )
+        return construct_hamiltonian_for_each_timestep_noise_realisation_batchwise(
+            time_evolving_elements=noise,
+            operators_for_time_evolving_elements=batched_noise_operators,
         )
 
-        interaction_hamiltonians = create_interaction_hamiltonians_for_each_timestep_noise_relisation_batchwise(
-            control_unitaries=all_timesteps_control_unitaries,
-            noise_hamiltonians=noise_hamiltonians,
-        )
-
-        exponentiated_scaled_interaction_hamiltonians = (
-            return_exponentiated_scaled_hamiltonians(
-                hamiltonians=interaction_hamiltonians,
-                delta_T=self.delta_t,
-            )
-        )
-
-        final_timestep_interaction_unitaries = compute_unitary_at_timestep(
-            exponential_hamiltonians=exponentiated_scaled_interaction_hamiltonians,
-        )
-
-        return construct_batch_of_qfs_operators(
-            final_step_control_unitaries=all_timesteps_control_unitaries[:, -1],
-            final_timestep_interaction_unitaries=final_timestep_interaction_unitaries,
-        )
-
-    def compute_qfs_from_control_and_noise(
+    def compute_total_unitary(
         self,
-        all_timesteps_control_unitaries: torch.Tensor,
-        noise: Optional[torch.Tensor] = None,
+        hamiltonians: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Simulate the evolution of a qubit under the influence of a
-        control as described by the control pulse time series and a
-        noise Hamiltonian. Returns the VO operators.
+        """Computes the total time-ordered evolution unitary U(T) from step Hamiltonians.
 
         Args:
-            all_timesteps_control_unitaries (torch.Tensor):
-                The time series representing the pulses suggested by the
-                model. Expected shape:
-                (
-                    total_num_examples,
-                    num_time_steps,
-                    system_dimension,
-                    system_dimension,
-                )
+            hamiltonians: Time-dependent Hamiltonian tensor H(t_m) of shape
+                (batch_size, num_timesteps, ..., system_dimension, system_dimension).
+
         Returns:
-            vo_operators (torch.Tensor):
-                The VO operators. Expected shape:
-                (
-                    3,
-                    total_num_examples,
-                    num_time_steps,
-                    system_dimension,
-                    system_dimension,
-                )
+            Total evolution operator U(T) of shape
+            (batch_size, ..., system_dimension, system_dimension).
         """
-        qfs_operators = self.compute_qfs_operators(
-            all_timesteps_control_unitaries=all_timesteps_control_unitaries,
-            noise=noise,
+        if hamiltonians.shape[-1] == 2:
+            return compute_total_unitary_2x2(
+                hamiltonians=hamiltonians,
+                delta_T=self.delta_t,
+            )
+
+        scaled_exponentiated_hamiltonians = return_exponentiated_scaled_hamiltonians(
+            hamiltonians=hamiltonians,
+            delta_T=self.delta_t,
         )
 
-        alpha_sols = torch.real(qfs_operators[:, :, 0, 1])
-        beta_sols = -torch.imag(qfs_operators[:, :, 0, 1])
-        gamma_sols = torch.real(qfs_operators[:, :, 0, 0])
-        stacked = torch.stack((alpha_sols, beta_sols, gamma_sols), dim=2)
-        return stacked.reshape(qfs_operators.shape[0], -1)
+        return compute_unitary_at_timestep(
+            exponential_hamiltonians=scaled_exponentiated_hamiltonians,
+        )
+
+    def compute_expectations_from_noise_and_control(
+        self,
+        control_pulse_time_series: torch.Tensor,
+        noise: Optional[torch.Tensor] = None,
+        noise_scale: float = 1.0,
+    ) -> torch.Tensor:
+        """Simulates the noisy control sequence and returns the 3x3 QFS expectation matrix.
+
+        Constructs H(t_m) = H_ctrl(t_m) + H_noise(t_m), integrates the Lie-Trotter
+        evolution operator U(T), and averages the 9 Pauli expectations over all
+        stochastic realisations (Section 3.4).
+
+        For 2x2 single-qubit systems, uses `compute_unitary_from_pauli_channels` to
+        integrate the evolution directly in real SU(2) quaternion space without
+        allocating intermediate (B, M, K, 2, 2) complex64 Hamiltonian tensors.
+
+        Args:
+            control_pulse_time_series: Control pulse tensor of shape
+                (num_timesteps, num_shots, num_control_channels).
+            noise: Optional stochastic noise tensor of shape
+                (batch_size, num_timesteps, num_shots, num_noise_channels). If None,
+                simulates noise-free evolution under `control_pulse_time_series`.
+            noise_scale: Optional global amplitude multiplier applied to `noise`.
+
+        Returns:
+            Ensemble-averaged Pauli expectation values of shape (batch_size, 3, 3).
+        """
+        if self.control_dynamic_operators.shape[-1] == 2:
+            total_unitary = compute_unitary_from_pauli_channels(
+                control_pulse_time_series=control_pulse_time_series,
+                max_amp=self.max_amp,
+                delta_t=self.delta_t,
+                control_dynamic_operators=self.control_dynamic_operators,
+                noise_dynamic_operators=self.noise_dynamic_operators,
+                control_static_operators=self.control_static_operators,
+                noise=noise,
+                noise_scale=noise_scale,
+            )
+            return compute_expectations_from_total_unitary(
+                total_unitary=total_unitary,
+            )
+
+        all_timesteps_control_hamiltonians = self.compute_control_hamiltonians(
+            control_pulse_time_series=control_pulse_time_series
+        )
+
+        if all_timesteps_control_hamiltonians.ndim == 4:
+            all_timesteps_control_hamiltonians = (
+                all_timesteps_control_hamiltonians.unsqueeze(0)
+            )
+
+        if noise is not None:
+            scaled_noise = noise * noise_scale if noise_scale != 1.0 else noise
+            all_timesteps_noise_hamiltonians = self.compute_noise_hamiltonians(
+                noise=scaled_noise
+            )
+
+            total_hamiltonians = (
+                all_timesteps_control_hamiltonians + all_timesteps_noise_hamiltonians
+            )
+        else:
+            total_hamiltonians = all_timesteps_control_hamiltonians
+
+        total_unitary = self.compute_total_unitary(hamiltonians=total_hamiltonians)
+
+        return compute_expectations_from_total_unitary(
+            total_unitary=total_unitary,
+        )

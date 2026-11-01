@@ -1,88 +1,88 @@
+"""Signal processing and stochastic synthesis functions for qubit noise generation.
+
+Implements the physical noise models and energy normalisation protocols described in
+Sections 3.1 and 3.2 of the manuscript, including:
+- Gaussian time-domain envelopes for non-stationary noise bursts.
+- Power spectral density (PSD) construction and Timmer-Koenig synthesis for 1/f
+  and 1/f-with-bump noise processes.
+- Moving-average filtered Gaussian coloured noise.
+- Per-profile ensemble signal energy normalisation to calibrate T_2* = T.
+"""
+
+from typing import Optional, Union
+
 import torch
-from typing import Union, Optional
 
 
 def generate_time_domain_signal_for_noise(
     time_range: torch.Tensor,
     total_time: Union[float, int],
-    peak_position: int = 0.5,
+    peak_position: Union[float, torch.Tensor] = 0.5,
 ) -> torch.Tensor:
-    """
-    Generate a time domain signal for to be used in the generation of
-    non-stationary noise. See:
-    https://www.nature.com/articles/s41597-022-01639-1
-    for details.
+    """Generates a Gaussian time-domain envelope for non-stationary noise processes.
+
+    Modulates stationary noise time series via g(t_m) = exp(-(t_m - c * T)^2 / (2 * sigma_t^2)),
+    where sigma_t = T / 6 and c is the relative peak position in [0, 1] (see Section 3.1).
 
     Args:
-        time_range (torch.Tensor):
-            The time range for which to generate the signal. Shape:
-            (
-                number_of_time_steps,
-            )
-        total_time (Union[float, int]):
-            Total time for which the system is simulated.
-        number_of_time_steps (int):
-            Number of time steps for which the system is simulated.
+        time_range: 1D tensor of discrete time points t_m of shape (number_of_time_steps,).
+        total_time: Total duration T of the pulse sequence.
+        peak_position: Relative peak centre point c in [0, 1], either a scalar float
+            or a batch tensor of shape (total_num_examples, 1).
 
     Returns:
-        torch.Tensor:
-            The time domain signal. Shape:
-            (
-                number_of_time_steps,
-            )
+        Time-domain Gaussian envelope tensor of shape (number_of_time_steps,) if
+        `peak_position` is a scalar, or (total_num_examples, number_of_time_steps)
+        if `peak_position` is a 2D batch tensor.
     """
-    return 1 - (torch.abs(time_range - peak_position * total_time) * 2)
+    sigma = total_time / 6.0
+    return torch.exp(-0.5 * ((time_range - peak_position * total_time) / sigma) ** 2)
 
 
 def generate_spectral_density_of_one_on_f_noise_with_bump(
     frequencies: torch.Tensor,
-    alpha: float = 1,
-    mu: float = 30,
-    sigma: float = 5,
+    alpha: Union[float, torch.Tensor] = 1.0,
+    mu: Union[float, torch.Tensor] = 30.0,
+    sigma: float = 5.0,
     height: float = 0.5,
-    threshold_freq: Optional[float] = None,
-    flat_value: float = 1 / 16,
+    noise_floor: float = 1 / 16,
 ) -> torch.Tensor:
-    """
-    Generate a spectral density that has 1/f PSD with a Gaussian bump,
-    where the location, width of the bump, and the flat region beyond a
-    certain frequency can be parameterized.
+    """Computes the power spectral density (PSD) for 1/f noise with an optional Gaussian bump.
+
+    Evaluates S(f) = 1 / f^alpha + height * exp(-(f - mu)^2 / (2 * sigma^2)) + noise_floor
+    across positive frequencies, setting the singular 1/f DC component (f = 0) to zero
+    prior to adding the bump and white-noise floor. Setting `mu = 0.0` (or `height = 0.0`)
+    yields a pure 1/f spectrum without a high-frequency resonance bump.
 
     Args:
-        frequencies:
-            The frequencies for which to generate the spectral density.
-        alpha: Controls the slope of the 1/f noise.
-        mu: The mean of the Gaussian bump in the frequency domain.
-        sigma: The standard deviation   of the Gaussian bump.
-        height: The height of the Gaussian bump.
-        threshold_freq:
-            The frequency threshold beyond which the spectral density is
-            flat.
-        flat_value:
-            The value of the spectral density beyond the threshold
-            frequency.
+        frequencies: 1D tensor of non-negative real FFT frequencies of shape (num_freq_bins,).
+        alpha: 1/f spectral exponent alpha, either a scalar float or a tensor of shape
+            (total_num_examples, 1).
+        mu: Centre frequency bin mu of the Gaussian resonance bump, either a scalar float
+            or a tensor of shape (total_num_examples, 1).
+        sigma: Standard deviation (width) of the Gaussian frequency bump.
+        height: Peak amplitude of the Gaussian frequency bump.
+        noise_floor: Constant baseline white-noise floor added across all frequency bins.
 
     Returns:
-        torch.Tensor: The generated spectral density.
+        Power spectral density tensor of shape (num_freq_bins,) for scalar inputs,
+        or (total_num_examples, num_freq_bins) for batched tensor inputs.
     """
-    positive_frequencies = frequencies[frequencies >= 0]
+    if isinstance(alpha, torch.Tensor):
+        alpha = alpha.to(frequencies.dtype)
+    if isinstance(mu, torch.Tensor):
+        mu = mu.to(frequencies.dtype)
 
-    base_one_on_f_frequencies = 1 / (positive_frequencies + 1) ** alpha
+    # 1. Calculate 1/f^alpha decay for all positive frequencies except DC (0 Hz)
+    decay = 1 / (frequencies[1:] ** alpha)
 
-    if threshold_freq is None:
-        return base_one_on_f_frequencies
+    # 2. Pad a zero at the DC bin (handles both 1D [F] and 2D [N, F] tensors)
+    one_on_f = torch.nn.functional.pad(decay, (1, 0))
 
-    one_on_f_frequencies = base_one_on_f_frequencies * (
-        positive_frequencies <= threshold_freq
-    )
+    # 3. Evaluate Gaussian bump (broadcasting handles batch dimension automatically)
+    gaussian_bump = height * torch.exp(-((frequencies - mu) ** 2) / (2 * sigma**2))
 
-    flat_values = flat_value * (positive_frequencies > threshold_freq)
-
-    gaussian_bump = height * torch.exp(
-        -((positive_frequencies - mu) ** 2) / (2 * sigma**2)
-    )
-
-    return one_on_f_frequencies + flat_values + gaussian_bump
+    return one_on_f + gaussian_bump + noise_floor
 
 
 def generate_sqrt_scaled_spectral_density(
@@ -90,177 +90,182 @@ def generate_sqrt_scaled_spectral_density(
     spectral_density: torch.Tensor,
     number_of_time_steps: int,
 ) -> torch.Tensor:
-    """
-    A function which generates a spectral density that has been scaled
-    and then square rooted. This spectral density can be used to
-    generate noise with 1/f PSD.
+    """Converts a power spectral density (PSD) into discrete Fourier amplitude magnitudes.
+
+    Applies the scaling sqrt(S(f) * M^2 / T) required by PyTorch's unnormalised inverse
+    real fast Fourier transform (`torch.fft.irfft`).
 
     Args:
-        total_time (Union[float, int]):
-            Total time for which the system is simulated.
-        spectral_density (torch.Tensor):
-            The spectral density to scale and square root. Shape:
-            (
-                number_of_time_steps,
-            )
-        number_of_time_steps (int):
-            Number of time steps for which the system is simulated.
-        number_of_noise_realisations (int):
-            Number of noise realisations to generate.
+        total_time: Total sequence duration T.
+        spectral_density: Power spectral density tensor of shape (..., num_freq_bins).
+        number_of_time_steps: Total number of discrete timesteps M.
 
     Returns:
-        torch.Tensor:
-            Tensor of values which can be used to generate noise with
-            1/f PSD. Shape:
-            (
-                number_of_time_steps // 2
-            )
+        Fourier magnitude scaling tensor with the same shape as `spectral_density`.
     """
     return torch.sqrt(spectral_density * (number_of_time_steps**2) / total_time)
 
 
-def gerenate_noise_time_series_with_one_on_f_noise(
+def generate_noise_time_series_with_one_on_f_noise(
     sqrt_scaled_spectral_density: torch.Tensor,
     number_of_time_steps: int,
     number_of_noise_realisations: int,
     total_num_examples: int,
 ) -> torch.Tensor:
-    """
-    A function that generates a noise time domain signal.
+    """Synthesises time-domain 1/f noise realisations via the Timmer-Koenig algorithm.
+
+    Multiplies the target Fourier amplitude spectrum by complex Gaussian white noise
+    (producing random phases and Rayleigh-distributed magnitudes) and transforms back
+    to the time domain via inverse real FFT (see Section 3.1).
 
     Args:
-        sqrt_scaled_spectral_density (torch.Tensor):
-            The spectral density to scale and square root. Shape:
-            (
-                number_of_time_steps // 2,
-            )
-        number_of_time_steps (int):
-            Number of time steps for which the system is simulated.
-        number_of_noise_realisations (int):
-            Number of noise realisations to generate.
-        batch_size (int): Number of systems to simulate.
+        sqrt_scaled_spectral_density: Scaled Fourier amplitude spectrum of shape
+            (num_freq_bins,) or (total_num_examples, num_freq_bins).
+        number_of_time_steps: Number of discrete timesteps M per realisation.
+        number_of_noise_realisations: Number of stochastic realisations (shots) K
+            generated per noise profile.
+        total_num_examples: Number of distinct noise profiles N in the batch.
 
     Returns:
-        torch.Tensor:
-            The generated noise signal. Shape:
-            (
-                batch_size,
-                number_of_time_steps,
-                number_of_noise_realisations,
-
-            )
+        Contiguous time-domain noise tensor of shape
+        (total_num_examples, number_of_time_steps, number_of_noise_realisations).
     """
-    sqrt_scaled_spectral_density_expanded = sqrt_scaled_spectral_density[
-        None, None, ...
-    ]
+    device = sqrt_scaled_spectral_density.device
+    num_freq_bins = number_of_time_steps // 2 + 1
 
-    spectral_density_randomised_phases = (
-        sqrt_scaled_spectral_density_expanded
-        * torch.exp(
-            2
-            * torch.pi
-            * 1j
-            * torch.rand(
-                (
-                    total_num_examples,
-                    number_of_noise_realisations,
-                    number_of_time_steps // 2,
-                ),
-            )
+    # Expand spectral density to broadcast across (N, K, num_freq_bins)
+    if sqrt_scaled_spectral_density.dim() == 2:
+        sqrt_scaled_spectral_density_expanded = sqrt_scaled_spectral_density.unsqueeze(
+            1
         )
+    else:
+        sqrt_scaled_spectral_density_expanded = sqrt_scaled_spectral_density[
+            None, None, :
+        ]
+
+    # Timmer-Koenig method: independent normal real and imaginary components
+    # with variance 1/2 each so total complex variance is 1.
+    real_part = torch.randn(
+        (total_num_examples, number_of_noise_realisations, num_freq_bins),
+        device=device,
     )
+    imag_part = torch.randn(
+        (total_num_examples, number_of_noise_realisations, num_freq_bins),
+        device=device,
+    )
+    real_part.div_(1.41421356)
+    imag_part.div_(1.41421356)
 
-    noise = torch.fft.ifft(
-        torch.concatenate(
-            (
-                spectral_density_randomised_phases,
-                spectral_density_randomised_phases.conj().flip(dims=[-1]),
-            ),
-            dim=-1,
-        ),
-        dim=-1,
-    ).real
+    # DC (0 Hz) and Nyquist (for even M) bins must be purely real with unit variance
+    real_part[..., 0] = torch.randn(
+        (total_num_examples, number_of_noise_realisations), device=device
+    )
+    imag_part[..., 0].zero_()
 
-    return noise.permute(0, 2, 1)
+    if number_of_time_steps % 2 == 0:
+        real_part[..., -1] = torch.randn(
+            (total_num_examples, number_of_noise_realisations), device=device
+        )
+        imag_part[..., -1].zero_()
 
+    real_part.mul_(sqrt_scaled_spectral_density_expanded)
+    imag_part.mul_(sqrt_scaled_spectral_density_expanded)
 
-def generate_colour_filter_for_noise(
-    number_of_time_steps: int,
-    division_factor: int = 4,
-    device: Optional[torch.device] = None,
-) -> torch.Tensor:
-    """
-    Generate a colour filter for coloured noise. This is a filter that
-    is used to generate coloured noise. See:
-    https://www.nature.com/articles/s41597-022-01639-1
-    for details.
+    spectral_density_randomised = torch.complex(real_part, imag_part)
 
-    Args:
-        number_of_time_steps (int):
-            Number of time steps for which the system is simulated.
-        division_factor (int, optional):
-            The division factor for the colour filter. Defaults to 4.
-            This will control the frequency of the noise.
+    noise = torch.fft.irfft(spectral_density_randomised, n=number_of_time_steps, dim=-1)
 
-    Returns:
-        torch.Tensor:
-            The colour filter. Shape:
-            (
-                number_of_time_steps // division_factor,
-            )
-    """
-    return torch.ones((number_of_time_steps // division_factor), device=device)
+    return noise.permute(0, 2, 1).contiguous()
 
 
 def generate_coloured_gaussian_noise(
     total_num_examples: int,
-    colour_filter: torch.Tensor,
     number_of_time_steps: int,
     number_of_noise_realisations: int,
-    division_factor: int = 4,
+    division_factor: Union[int, torch.Tensor] = 4,
     device: Optional[torch.device] = None,
-):
-    """
-    Generate non-stationary coloured Gaussian noise with specified
-    time domain signal and colour filter. Can implement noise profile 3
-    and 4 See: https://www.nature.com/articles/s41597-022-01639-1 for
-    details.
+) -> torch.Tensor:
+    """Generates Gaussian coloured noise using a moving-average filter over white noise.
+
+    Applies a sliding-window sum of length M // d (via cumulative sums) to standard
+    normal white noise, where the division factor d controls the correlation time
+    (see Section 3.1).
 
     Args:
-        batch_size (int):
-            Number of systems to simulate.
-        time_domain_signal (torch.Tensor):
-            The time domain signal. Shape:
-            (
-                number_of_time_steps,
-            )
-        colour_filter (torch.Tensor):
-            The colour filter. Shape:
-            (
-                number_of_time_steps // division_factor,
-            )
-        number_of_time_steps (int):
-            Number of time steps for which the system is simulated.
-        number_of_noise_realisations (int):
-            Number of noise realisations to generate.
-        division_factor (int, optional):
-            The division factor for the colour filter. Defaults to 4.
-            This will control the frequency of the noise.
+        total_num_examples: Number of distinct noise profiles N in the batch.
+        number_of_time_steps: Number of discrete timesteps M per realisation.
+        number_of_noise_realisations: Number of stochastic realisations (shots) K
+            generated per noise profile.
+        division_factor: Moving-average window division factor d, either a single
+            integer or a 1D integer tensor of shape (total_num_examples,).
+        device: PyTorch device on which to allocate the noise tensors.
+
+    Returns:
+        Contiguous time-domain coloured Gaussian noise tensor of shape
+        (total_num_examples, number_of_time_steps, number_of_noise_realisations).
     """
+    if isinstance(division_factor, int):
+        division_factor = torch.full(
+            (total_num_examples,), division_factor, device=device
+        )
+
+    N = total_num_examples
+
+    # Allocate white noise long enough for the maximum filter window (d_min = 2 -> M // 2)
+    max_filter_len = number_of_time_steps // 2
+    total_len = number_of_time_steps + max_filter_len
+
     random_numbers = torch.randn(
-        (
-            total_num_examples * number_of_noise_realisations,
-            1,
-            number_of_time_steps + (number_of_time_steps // division_factor) - 1,
-        ),
+        (N, number_of_noise_realisations, total_len),
         device=device,
     )
 
-    colour_filter_expanded = colour_filter[None, None, ...]
+    padded = torch.nn.functional.pad(random_numbers, (1, 0))
+    cum_sum = torch.cumsum(padded, dim=-1)
 
-    noise = torch.nn.functional.conv1d(
-        random_numbers, colour_filter_expanded, padding="valid"
+    noise = torch.empty(
+        (N, number_of_noise_realisations, number_of_time_steps), device=device
     )
 
-    noise = noise.view(total_num_examples, number_of_noise_realisations, -1)
-    return noise.permute(0, 2, 1)
+    filter_lengths = torch.div(
+        number_of_time_steps, division_factor, rounding_mode="floor"
+    ).tolist()
+
+    for i, flen in enumerate(filter_lengths):
+        noise[i] = (
+            cum_sum[i, :, flen : flen + number_of_time_steps]
+            - cum_sum[i, :, :number_of_time_steps]
+        )
+
+    return noise.permute(0, 2, 1).contiguous()
+
+
+def normalize_noise_ensemble_per_profile(
+    noise_tensor: torch.Tensor, target_energy: float = 1.0
+) -> torch.Tensor:
+    """Normalises a batch of multi-axis noise ensembles to a target sequence energy.
+
+    Scales each noise profile independently in-place so its ensemble-averaged signal
+    energy matches `target_energy` (Section 3.2, Eqs. 11-12):
+        beta_j(t_m) -> beta_j(t_m) * sqrt(E_target / E_signal),
+    where E_signal is summed over all timesteps M and noise axes, and averaged
+    over all realisations K.
+
+    Args:
+        noise_tensor: Batch of noise realisations of shape
+            (num_profiles, num_time_steps, num_shots, num_axes).
+        target_energy: Target expected sequence energy E_target for the noise class.
+
+    Returns:
+        Energy-normalised noise tensor of the same shape as `noise_tensor`.
+    """
+    # 1. Fused L2 norm over Time (dim=1) and Axes (dim=3) avoids temporary (N, M, K, 2) allocations
+    shot_norms = torch.linalg.vector_norm(noise_tensor, dim=(1, 3))
+
+    # 2. Average squared norm over Shots (dim=1) to get expected energy per profile: (N,)
+    expected_energy_per_profile = torch.mean(shot_norms.square(), dim=1)
+
+    # 3. Compute amplitude scaling factor per profile and apply in-place
+    scale_factor = torch.sqrt(target_energy / (expected_energy_per_profile + 1e-8))
+
+    return noise_tensor.mul_(scale_factor.view(-1, 1, 1, 1))
